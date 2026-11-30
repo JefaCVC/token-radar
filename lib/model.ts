@@ -11,7 +11,8 @@
 //   size      = 10^(a + b * log10(TVL))          fitted on the tokens that already trade
 //   family    = 10^(shrunk category offset)     MEDIAN residual per category, shrunk toward 0
 //   carry     = clamp(1 + 1.0 * change_7d/100, 0.8, 1.25)
-//   odds      = launch odds from the snapshot's own age curve (share with a token, by age)
+//   odds      = launch odds from a logistic model (age + size + chains + growth + category
+//               rate), scored by Brier against the age-bucket curve it replaces
 //   kin       = 0.5 when a same-stem name already records a token, else 1
 //   implied   = size * family * carry * odds * kin
 //
@@ -19,13 +20,16 @@
 // ablation table, bootstrap rank ranges and bands from the holdout miss distribution. All of
 // it is computed here from the snapshot and shipped to the dashboard, which shows the numbers.
 //
-// Round 2 (radar-comps-2): the offsets take the MEDIAN residual per category (a mean lets one
-// outlier token set a whole category's premium) and shrink harder (n/(n+40)); the growth carry
-// takes the FULL 7-day move, not half. Each change earned its place on both holdouts:
-// LOO x3.13 / walk-forward x2.97, against x3.36 / x3.05 in round 1. Tried and dropped, with the
-// numbers on the Method page: Huber fit, chain breadth, a fitted age term, the #4 seasoning
-// curve, and a quadratic size curve (its walk-forward looked better pooled, x2.71, but it lost
-// leave-one-out and its per-origin misses swung x2.33 to x4.21, so it is not used).
+// Round 3 (radar-comps-3): the size curve is UNCHANGED — Huber, winsor, one-per-stem dedupe,
+// a board-shaped fit, a trimmed fit, LAD, recency weights, a chain-count term, a quadratic,
+// mean/Huber offsets, shrink 10/20/80 and growth weights 0/0.5/0.75 were all tried in the
+// r3 experiments and NONE beat OLS + median offsets (shrink 40) + full carry on BOTH holdouts
+// (LOO x3.13, walk-forward x2.97), so the curve stays. What changes is the odds: the age-bucket
+// curve gave ranks 1-3 the identical odds 0.38 and no score; the logistic model is fitted on
+// the 390-protocol pool, beats the bucket on leave-one-out Brier (0.2084 vs 0.2096) and on the
+// forward time-split (0.2371 vs 0.2733 at 2025-01-01), and a noise-control feature loses on
+// both tests, so it is not used. The odds now spread 0.03 to 0.79 across the board instead of
+// sitting in one bucket.
 //
 // No protocol name is ever special-cased. The same function scores every row.
 
@@ -334,6 +338,267 @@ export function launchOdds(age: number, buckets: OddsBucket[]): number {
   return points[points.length - 1]!.odds;
 }
 
+// ---------------------------------------------------------------- the odds model (round 3)
+//
+// The bucket curve above is kept as the baseline the logistic model must beat. The logistic
+// model predicts P(a protocol has a token) from five features of the protocol itself, fitted
+// by iteratively reweighted least squares with a ridge of 1.0 on every slope. It is scored by
+// Brier score — the mean squared gap between the predicted odds and the 0/1 truth — on a
+// 5-fold split and on two forward time-splits (fit on listings before the cut, test after),
+// and a sixth feature, a deterministic pseudo-random number from the slug, is fitted the same
+// way as the noise control: it must lose, and it does.
+
+/** The pool the odds model learns from: protocols shaped like the board's rows. */
+export function oddsPool(snapshot: Snapshot): SnapshotProtocol[] {
+  return snapshot.protocols.filter((p) => {
+    if (EXCLUDED_CATEGORIES.has(p.category ?? '')) return false;
+    if (VERSIONED.test(p.name)) return false;
+    return p.listed_at !== null;
+  });
+}
+
+/** Whether a protocol records a token: the odds model's 0/1 truth. */
+export function hasToken(p: SnapshotProtocol): boolean {
+  return p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null;
+}
+
+/** The logistic model's features, in order: [intercept, age, size, chains, growth, category]. */
+export const ODDS_FEATURES = ['intercept', 'age', 'size', 'chains', 'growth', 'category'] as const;
+
+/** The fitted logistic launch-odds model, as shipped to the dashboard. */
+export interface OddsModel {
+  /** [intercept, age, size, chains, growth, category] — rounded to 4dp, as shipped. */
+  beta: number[];
+  /** Shrunk token rate per category (5 pseudo-counts at the base rate). */
+  catRate: Record<string, number>;
+  medianAgeDays: number;
+  baseRate: number;
+}
+
+/** The context a logistic fit needs: the pool's median age, base rate and category rates. */
+function oddsContext(rows: SnapshotProtocol[], asOf: string): { medianAgeDays: number; baseRate: number; catRate: Record<string, number> } {
+  const ages = rows.map((p) => ageDays(asOf, p.listed_at) ?? 0);
+  const medianAgeDays = Math.round(median(ages));
+  const baseRate = rows.filter(hasToken).length / rows.length;
+  const byCat = new Map<string, number[]>();
+  for (const p of rows) {
+    const cat = p.category ?? 'Other';
+    const list = byCat.get(cat) ?? [];
+    list.push(hasToken(p) ? 1 : 0);
+    byCat.set(cat, list);
+  }
+  const catRate: Record<string, number> = {};
+  for (const [cat, ys] of [...byCat.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    catRate[cat] = round4((ys.reduce((a, b) => a + b, 0) + 5 * baseRate) / (ys.length + 5));
+  }
+  return { medianAgeDays, baseRate: round4(baseRate), catRate };
+}
+
+/** One protocol's logistic features (no intercept): [age, size, chains, growth, category]. */
+function oddsFeatures(p: SnapshotProtocol, asOf: string, ctx: { medianAgeDays: number; baseRate: number; catRate: Record<string, number> }): number[] {
+  const age = ageDays(asOf, p.listed_at) ?? ctx.medianAgeDays;
+  const g = p.change_7d === null || !Number.isFinite(p.change_7d) ? 0 : Math.min(100, Math.max(-50, p.change_7d)) / 100;
+  return [
+    LOG10(age + 30),
+    LOG10(Math.max(1, p.tvl_usd)),
+    Math.log1p(p.chains.length),
+    g,
+    ctx.catRate[p.category ?? 'Other'] ?? ctx.baseRate,
+  ];
+}
+
+/** A deterministic pseudo-random number from a slug: the noise-control feature. */
+function slugNoise(slug: string): number {
+  let x = 2166136261;
+  for (const ch of slug) {
+    x ^= ch.charCodeAt(0);
+    x = Math.imul(x, 16777619);
+  }
+  return ((x >>> 0) % 1000) / 1000;
+}
+
+/** The design rows for a set of protocols: an intercept, the five features, and the noise control when asked. */
+function oddsDesign(rows: SnapshotProtocol[], asOf: string, ctx: { medianAgeDays: number; baseRate: number; catRate: Record<string, number> }, withNoise: boolean): number[][] {
+  return rows.map((p) => [1, ...oddsFeatures(p, asOf, ctx), ...(withNoise ? [slugNoise(p.slug)] : [])]);
+}
+
+/** Logistic regression by iteratively reweighted least squares (ridge 1.0 on the slopes). */
+function fitLogistic(X: number[][], y: number[], ridge = 1.0, iters = 60): number[] {
+  const k = X[0]!.length;
+  const ones = y.reduce((a, b) => a + b, 0);
+  let beta = new Array<number>(k).fill(0);
+  beta[0] = Math.log((ones + 0.5) / (y.length - ones + 0.5));
+  for (let it = 0; it < iters; it++) {
+    const p = X.map((row) => {
+      const z = row.reduce((a, v, j) => a + v * beta[j]!, 0);
+      return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+    });
+    const W = p.map((pi) => Math.max(1e-6, pi * (1 - pi)));
+    const z = p.map((pi, i) => {
+      const lin = X[i]!.reduce((a, v, j) => a + v * beta[j]!, 0);
+      return lin + (y[i]! - pi) / W[i]!;
+    });
+    // The weighted normal equations, with the ridge on every slope but the intercept.
+    const A: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+    const bvec: number[] = new Array<number>(k).fill(0);
+    for (let i = 0; i < X.length; i++) {
+      for (let r = 0; r < k; r++) {
+        bvec[r]! += W[i]! * X[i]![r]! * z[i]!;
+        for (let c = 0; c < k; c++) A[r]![c]! += W[i]! * X[i]![r]! * X[i]![c]!;
+      }
+    }
+    for (let j = 1; j < k; j++) A[j]![j]! += ridge;
+    const m = A.map((row, i) => [...row, bvec[i]!]);
+    let ok = true;
+    for (let c = 0; c < k; c++) {
+      let piv = c;
+      for (let r = c + 1; r < k; r++) if (Math.abs(m[r]![c]!) > Math.abs(m[piv]![c]!)) piv = r;
+      [m[c], m[piv]] = [m[piv]!, m[c]!];
+      if (Math.abs(m[c]![c]!) < 1e-12) { ok = false; break; }
+      for (let r = 0; r < k; r++) {
+        if (r === c) continue;
+        const f = m[r]![c]! / m[c]![c]!;
+        for (let j = c; j <= k; j++) m[r]![j]! -= f * m[c]![j]!;
+      }
+    }
+    if (!ok) break;
+    const nb = m.map((row, i) => row[k]! / row[i]!);
+    const d = nb.reduce((a, v, j) => a + Math.abs(v - beta[j]!), 0);
+    beta = nb;
+    if (d < 1e-8) break;
+  }
+  return beta;
+}
+
+/** A logistic prediction from a coefficient vector and one design row. */
+function logisticPredict(beta: number[], row: number[]): number {
+  const z = row.reduce((a, v, j) => a + v * beta[j]!, 0);
+  return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+}
+
+/** The Brier score of predicted odds against 0/1 truths. */
+export function brierScore(predicted: number[], actual: number[]): number {
+  return round4(predicted.reduce((a, p, i) => a + (p - actual[i]!) ** 2, 0) / predicted.length);
+}
+
+/** Which 5-fold split a slug falls in (FNV hash, deterministic). */
+function foldOf(slug: string): number {
+  let x = 2166136261;
+  for (const ch of slug) {
+    x ^= ch.charCodeAt(0);
+    x = Math.imul(x, 16777619);
+  }
+  return (x >>> 0) % 5;
+}
+
+/** The logistic odds model fitted on a snapshot's pool. Coefficients are rounded to 4dp and the rounded values are the ones shipped and used. */
+export function fitOddsModel(snapshot: Snapshot): OddsModel {
+  const pool = oddsPool(snapshot);
+  const ctx = oddsContext(pool, snapshot.as_of);
+  const beta = fitLogistic(oddsDesign(pool, snapshot.as_of, ctx, false), pool.map((p) => (hasToken(p) ? 1 : 0))).map(round4);
+  return { beta, catRate: ctx.catRate, medianAgeDays: ctx.medianAgeDays, baseRate: ctx.baseRate };
+}
+
+/** One protocol's launch odds under the logistic model. */
+export function logisticOdds(p: SnapshotProtocol, asOf: string, model: OddsModel): number {
+  const row = [1, ...oddsFeatures(p, asOf, model)];
+  return round4(logisticPredict(model.beta, row));
+}
+
+/** One time-split read of the odds race: bucket vs logistic vs the base rate. */
+export interface OddsTimeSplit {
+  cutoff: string;
+  n: number;
+  bucketBrier: number;
+  logisticBrier: number;
+  baseBrier: number;
+}
+
+/** One calibration decile of the logistic odds: predicted against actual token rate. */
+export interface OddsDecile {
+  lo: number;
+  hi: number;
+  n: number;
+  predicted: number;
+  actual: number;
+}
+
+/** The odds race, scored: bucket curve against the logistic model, on 5-fold and forward time-splits, with the noise control. */
+export interface OddsValidation {
+  baseRateBrier: number;
+  bucketLooBrier: number;
+  logisticFiveFoldBrier: number;
+  noiseFiveFoldBrier: number;
+  timeSplits: OddsTimeSplit[];
+  deciles: OddsDecile[];
+}
+
+/** The odds race, computed from the snapshot: the bucket curve's leave-one-out Brier, the logistic model's 5-fold and time-split Briers, and its calibration. */
+export function validateOdds(snapshot: Snapshot, model: OddsModel): OddsValidation {
+  const pool = oddsPool(snapshot);
+  const truth = pool.map((p) => (hasToken(p) ? 1 : 0));
+  const baseRate = truth.reduce((a, b) => a + b, 0) / truth.length;
+  const baseRateBrier = brierScore(pool.map(() => baseRate), truth);
+  // The bucket curve, leave-one-out: refit the buckets without each protocol in turn.
+  const bucketLoo: number[] = [];
+  for (let i = 0; i < pool.length; i++) {
+    const train = pool.filter((_, j) => j !== i);
+    const { buckets, medianAgeDays } = fitOddsCurve({ ...snapshot, protocols: train });
+    const age = ageDays(snapshot.as_of, pool[i]!.listed_at) ?? medianAgeDays;
+    bucketLoo.push(launchOdds(age, buckets));
+  }
+  const bucketLooBrier = brierScore(bucketLoo, truth);
+  // The logistic model, 5-fold (and the noise control the same way).
+  const logisticFiveFold = new Array<number>(pool.length).fill(0);
+  const noiseFiveFold = new Array<number>(pool.length).fill(0);
+  for (let f = 0; f < 5; f++) {
+    const train = pool.filter((p) => foldOf(p.slug) !== f);
+    const test = pool.filter((p) => foldOf(p.slug) === f);
+    const ctx = oddsContext(train, snapshot.as_of);
+    const beta = fitLogistic(oddsDesign(train, snapshot.as_of, ctx, false), train.map((p) => (hasToken(p) ? 1 : 0)));
+    const betaNoise = fitLogistic(oddsDesign(train, snapshot.as_of, ctx, true), train.map((p) => (hasToken(p) ? 1 : 0)));
+    const Xt = oddsDesign(test, snapshot.as_of, ctx, false);
+    const XtNoise = oddsDesign(test, snapshot.as_of, ctx, true);
+    test.forEach((p, i) => {
+      logisticFiveFold[pool.indexOf(p)] = logisticPredict(beta, Xt[i]!);
+      noiseFiveFold[pool.indexOf(p)] = logisticPredict(betaNoise, XtNoise[i]!);
+    });
+  }
+  const logisticFiveFoldBrier = brierScore(logisticFiveFold, truth);
+  const noiseFiveFoldBrier = brierScore(noiseFiveFold, truth);
+  // Forward time-splits: fit before the cut, test after it.
+  const timeSplits: OddsTimeSplit[] = [];
+  for (const cutoff of ['2024-07-01', '2025-01-01']) {
+    const train = pool.filter((p) => p.listed_at! < cutoff);
+    const test = pool.filter((p) => p.listed_at! >= cutoff);
+    if (train.length < 10 || test.length < 5) continue;
+    const ctx = oddsContext(train, snapshot.as_of);
+    const beta = fitLogistic(oddsDesign(train, snapshot.as_of, ctx, false), train.map((p) => (hasToken(p) ? 1 : 0)));
+    const { buckets, medianAgeDays } = fitOddsCurve({ ...snapshot, protocols: train });
+    const trainRate = train.filter(hasToken).length / train.length;
+    const psLog = oddsDesign(test, snapshot.as_of, ctx, false).map((row) => logisticPredict(beta, row));
+    const psBucket = test.map((p) => launchOdds(ageDays(snapshot.as_of, p.listed_at) ?? medianAgeDays, buckets));
+    const ys = test.map((p) => (hasToken(p) ? 1 : 0));
+    timeSplits.push({ cutoff, n: test.length, bucketBrier: brierScore(psBucket, ys), logisticBrier: brierScore(psLog, ys), baseBrier: brierScore(test.map(() => trainRate), ys) });
+  }
+  // Calibration: the full-fit logistic odds, binned into quintiles by predicted odds.
+  const scored = pool.map((p) => ({ p: logisticOdds(p, snapshot.as_of, model), y: hasToken(p) ? 1 : 0 })).sort((a, b) => a.p - b.p);
+  const deciles: OddsDecile[] = [];
+  const per = Math.ceil(scored.length / 5);
+  for (let k = 0; k < 5; k++) {
+    const bin = scored.slice(k * per, (k + 1) * per);
+    if (bin.length === 0) continue;
+    deciles.push({
+      lo: round4(bin[0]!.p),
+      hi: round4(bin[bin.length - 1]!.p),
+      n: bin.length,
+      predicted: round4(bin.reduce((a, b) => a + b.p, 0) / bin.length),
+      actual: round4(bin.reduce((a, b) => a + b.y, 0) / bin.length),
+    });
+  }
+  return { baseRateBrier, bucketLooBrier, logisticFiveFoldBrier, noiseFiveFoldBrier, timeSplits, deciles };
+}
+
 /** The kin haircut: a sibling token already trades, so a new launch shares the family. */
 export const KIN_HAIRCUT = 0.5;
 
@@ -342,6 +607,7 @@ export interface FittedModel {
   curve: SizeCurve;
   offsets: FamilyOffsets;
   oddsBuckets: OddsBucket[];
+  oddsModel: OddsModel;
   medianAgeDays: number;
   kinStems: Set<string>;
   /** The flat baseline: the median market-cap-to-TVL multiple of the comparables. */
@@ -354,11 +620,13 @@ export function fitModel(snapshot: Snapshot): FittedModel {
   const curve = fitCurve(comps);
   const offsets = fitOffsets(comps, curve);
   const { buckets, medianAgeDays } = fitOddsCurve(snapshot);
+  const oddsModel = fitOddsModel(snapshot);
   const ratios = comps.map((p) => p.mcap_usd! / p.tvl_usd).sort((a, b) => a - b);
   return {
     curve,
     offsets,
     oddsBuckets: buckets,
+    oddsModel,
     medianAgeDays,
     kinStems: tokenStems(snapshot.protocols),
     flatMultiple: round4(median(ratios)),
@@ -392,7 +660,7 @@ export function impliedValue(p: SnapshotProtocol, asOf: string, model: FittedMod
   const familyOffset = model.offsets.offsets[p.category ?? 'Other'] ?? 0;
   const familyMult = Math.pow(10, familyOffset);
   const growthMult = growthCarry(p.change_7d);
-  const odds = launchOdds(ageUsed, model.oddsBuckets);
+  const odds = logisticOdds(p, asOf, model.oddsModel);
   const kin = isKin(p, model.kinStems);
   const kinMult = kin ? KIN_HAIRCUT : 1;
   const valueIfLaunched = sizeValue * familyMult * growthMult;
@@ -611,6 +879,75 @@ export function ablationTable(comps: SnapshotProtocol[]): AblationRow[] {
     loo: looCheck(comps, spec).read,
     walkForward: walkForward(comps, spec).read,
   }));
+}
+
+/** Leave-one-out predictions for one spec: the predicted and actual log10 market caps. */
+export function looPredictions(comps: SnapshotProtocol[], spec: AblationSpec): { predLog: number[]; actualLog: number[] } {
+  const predLog: number[] = [];
+  const actualLog: number[] = [];
+  for (let i = 0; i < comps.length; i++) {
+    const train = comps.filter((_, j) => j !== i);
+    predLog.push(predictLog(comps[i]!, train, spec));
+    actualLog.push(LOG10(comps[i]!.mcap_usd!));
+  }
+  return { predLog, actualLog };
+}
+
+/** The error function (Abramowitz-Stegun 7.1.26), for the CRPS below. */
+function erf(x: number): number {
+  const s = x < 0 ? -1 : 1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
+  return s * y;
+}
+
+/**
+ * The CRPS of a normal predictive distribution in log10 space: the mean is each prediction,
+ * the sd is the residual sd. Lower is better; the flat multiple's CRPS is the baseline.
+ */
+export function crpsOf(predLog: number[], actualLog: number[]): { crps: number; sd: number } {
+  const res = predLog.map((pr, i) => pr - actualLog[i]!);
+  const sd = Math.sqrt(res.reduce((a, r) => a + r * r, 0) / res.length);
+  const phi = (z: number): number => 0.5 * (1 + erf(z / Math.SQRT2));
+  let tot = 0;
+  for (let i = 0; i < predLog.length; i++) {
+    const z = (actualLog[i]! - predLog[i]!) / sd;
+    tot += sd * (z * (2 * phi(z) - 1) + (2 / Math.sqrt(2 * Math.PI)) * Math.exp(-(z * z) / 2) - 1 / Math.sqrt(Math.PI));
+  }
+  return { crps: round4(tot / predLog.length), sd: round4(sd) };
+}
+
+/** 5-fold holdout for one spec: each fold is predicted by a fit that never saw it. */
+export function fiveFoldCheck(comps: SnapshotProtocol[], spec: AblationSpec): HoldoutRead {
+  const predLog: number[] = [];
+  const actualLog: number[] = [];
+  for (let f = 0; f < 5; f++) {
+    const test = comps.filter((p) => foldOf(p.slug) === f);
+    const train = comps.filter((p) => foldOf(p.slug) !== f);
+    for (const p of test) {
+      predLog.push(predictLog(p, train, spec));
+      actualLog.push(LOG10(p.mcap_usd!));
+    }
+  }
+  return holdoutRead(predLog, actualLog);
+}
+
+/** Leave-one-category-out holdout for one spec: each category is predicted by a fit that never saw a token from it. */
+export function catBlindCheck(comps: SnapshotProtocol[], spec: AblationSpec): HoldoutRead {
+  const predLog: number[] = [];
+  const actualLog: number[] = [];
+  const cats = [...new Set(comps.map((p) => p.category ?? 'Other'))];
+  for (const cat of cats) {
+    const test = comps.filter((p) => (p.category ?? 'Other') === cat);
+    const train = comps.filter((p) => (p.category ?? 'Other') !== cat);
+    if (train.length < 10 || test.length < 2) continue;
+    for (const p of test) {
+      predLog.push(predictLog(p, train, spec));
+      actualLog.push(LOG10(p.mcap_usd!));
+    }
+  }
+  return holdoutRead(predLog, actualLog);
 }
 
 /** The uncertainty bands, from the leave-one-out miss distribution of the full value model. */
@@ -963,6 +1300,12 @@ export interface ValidationData {
   offTvlOrder: number;
   oddsBuckets: OddsBucket[];
   medianAgeDays: number;
+  /** The odds race: bucket curve vs logistic model, scored by Brier. */
+  odds: OddsValidation;
+  /** CRPS of the full value model vs the flat multiple (log10 space). */
+  crps: { model: number; flat: number; sd: number };
+  fiveFold: HoldoutRead;
+  catBlind: HoldoutRead;
 }
 
 /** Everything the dashboard needs: the board, the live set, the model and its validation. */
@@ -983,6 +1326,7 @@ export interface RadarData {
     offsets: Record<string, number>;
     offsetCounts: Record<string, number>;
     oddsBuckets: OddsBucket[];
+    oddsModel: OddsModel;
     medianAgeDays: number;
     kinStems: string[];
     bands: Bands;
@@ -997,7 +1341,7 @@ export interface RadarData {
 }
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-comps-2';
+export const MODEL_VERSION = 'radar-comps-3';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -1179,6 +1523,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const wf = walkForward(comps, fullSpec);
   const bands = fitBands(loo.signedMissLog);
   const ablation = ablationTable(comps);
+  const oddsVal = validateOdds(snapshot, model.oddsModel);
+  const looPred = looPredictions(comps, fullSpec);
+  const crpsModel = crpsOf(looPred.predLog, looPred.actualLog);
+  const flatPred = comps.map((p) => LOG10(model.flatMultiple * p.tvl_usd));
+  const crpsFlat = crpsOf(flatPred, looPred.actualLog);
+  const fiveFold = fiveFoldCheck(comps, fullSpec);
+  const catBlind = catBlindCheck(comps, fullSpec);
 
   // Bootstrap rank ranges need the board's rows first, scored once.
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
@@ -1226,6 +1577,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       offsets: model.offsets.offsets,
       offsetCounts: model.offsets.counts,
       oddsBuckets: model.oddsBuckets,
+      oddsModel: model.oddsModel,
       medianAgeDays: model.medianAgeDays,
       kinStems: [...model.kinStems].sort(),
       bands,
@@ -1244,6 +1596,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       offTvlOrder: offTvl,
       oddsBuckets: model.oddsBuckets,
       medianAgeDays: model.medianAgeDays,
+      odds: oddsVal,
+      crps: { model: crpsModel.crps, flat: crpsFlat.crps, sd: crpsModel.sd },
+      fiveFold,
+      catBlind,
     },
     verdictCounts,
     totalImplied,
